@@ -1,0 +1,36 @@
+# AutoCaption
+
+> AutoCaption is a browser-based AI video caption generator for creators and teams. It transcribes video, creates timestamped captions, supports translation into 40+ target languages, and provides editable subtitle and styled export workflows.
+
+## Product
+- [Homepage](https://autocaption.app/): AutoCaption overview and product entry point
+- [Caption generator](https://autocaption.app/caption): Upload, transcribe, translate, edit, and style video captions
+- [Roman Urdu caption generator](https://autocaption.app/roman-urdu-caption-generator): Generate editable Roman Urdu captions in Latin script
+- [Pricing](https://autocaption.app/pricing): Current Free, Pro, and Business plan details
+- [Full LLM context](https://autocaption.app/llms-full.txt): Expanded product, workflow, and guide summaries for AI retrieval
+
+## Guides
+- [Blog](https://autocaption.app/blog): AutoCaption guides and comparisons
+- [Blog RSS feed](https://autocaption.app/feed.xml): Latest AutoCaption captioning guides for crawlers and feed readers
+- [AI video editing in 2026](https://autocaption.app/blog/ai-video-editing-2026): Overview of automated video-editing workflows
+- [AI video editor vs manual editing](https://autocaption.app/blog/ai-video-editor-vs-manual): Workflow comparison
+- [How to edit videos for social media](https://autocaption.app/blog/edit-videos-for-social-media): Practical formatting and caption guidance
+- [Repurpose YouTube videos into Shorts with captions](https://autocaption.app/blog/repurpose-youtube-videos-into-shorts-captions): Caption timing, review, and export workflow for vertical clips
+- [Podcast clip captions for Reels and Shorts](https://autocaption.app/blog/podcast-clip-captions-reels-shorts): Caption review workflow for podcast clips, speaker names, line breaks, and social exports
+- [How to choose a caption app for video](https://autocaption.app/blog/choose-caption-app-for-video): Checklist for editable drafts, timing review, export formats, and repeatable caption styles
+- [Captions vs subtitles](https://autocaption.app/blog/captions-vs-subtitles): Plain explanation of caption and subtitle terms for creators
+- [SRT vs VTT subtitle files](https://autocaption.app/blog/srt-vs-vtt-subtitle-files): When creators should export SRT, VTT, or both
+- [Caption line breaks for short-form video](https://autocaption.app/blog/caption-line-breaks-short-form-video): Readability guidance for Reels, TikTok, and Shorts captions
+- [UGC video captions for product demos](https://autocaption.app/blog/ugc-video-captions-product-demos): Caption review workflow for product demos, food clips, beauty videos, app walkthroughs, and short social ads
+
+## Legal
+- [Privacy Policy](https://autocaption.app/privacy)
+- [Terms of Service](https://autocaption.app/terms)
+
+## Product facts
+- Brand: AutoCaption
+- Website: https://autocaption.app
+- Primary workflow: generate and edit timestamped captions for video
+- Language features: Roman Urdu, Hindi, Urdu, Arabic, Persian, English, and other configured target languages
+- Subtitle workflow: editable captions with SRT and VTT support
+- Contact: hello@autocaption.app

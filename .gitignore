@@ -1,0 +1,30 @@
+node_modules
+.next
+.next/
+dist
+build
+.env
+.env.local
+.env.*.local
+npm-debug.log*
+yarn-debug.log*
+.DS_Store
+Thumbs.db
+tsconfig.tsbuildinfo
+.vscode
+.idea
+.playwright-mcp
+new
+
+credntials
+credentials
+*.p8
+
+# nested standalone mobile app (its own git remote)
+auto-caption-studio-app/
+
+# local SEO service-account credentials
+secrets/
+
+# local Supabase CLI link state
+supabase/.temp/
