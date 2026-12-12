@@ -231,7 +231,8 @@ export default function CaptionPage() {
             session.captions,
             videoUrl,
             session.videoBlob,
-            session.targetLanguage
+            session.targetLanguage,
+            { coverage: session.coverage, warnings: session.warnings }
           );
         }
       } catch (err) {
@@ -256,7 +257,8 @@ export default function CaptionPage() {
       saveSession(
         generator.captions,
         generator.videoFile,
-        generator.targetLanguage
+        generator.targetLanguage,
+        { coverage: generator.coverage, warnings: generator.warnings }
       ).catch(() => {});
     }
   }, [
@@ -264,6 +266,8 @@ export default function CaptionPage() {
     generator.captions,
     generator.videoFile,
     generator.targetLanguage,
+    generator.coverage,
+    generator.warnings,
   ]);
 
   const isProcessing =
@@ -476,6 +480,8 @@ export default function CaptionPage() {
           onReset={handleReset}
           onExport={handleExport}
           isPremium={isPremium}
+          qualityCoverage={generator.coverage}
+          qualityWarnings={generator.warnings}
         />
 
         <PaywallModal

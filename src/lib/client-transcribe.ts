@@ -1,20 +1,9 @@
 /**
  * Client-Side Transcription Orchestrator (Server-Proxied Whisper)
  *
- * v6 — AGENTIC, COVERAGE-FIRST PIPELINE
- *
- * Layers implemented here (see docs/AGENTIC_PIPELINE.md):
- *   L3  Silence-aware segmentation — cut transcription windows only at
- *       silences (from VAD), with a small overlap so no boundary word is lost.
- *       Falls back to uniform windows when VAD is unavailable.
- *   L4  Parallel transcription agents — Whisper verbose_json, per-window
- *       language detection, 3x retry with backoff.
- *   L5  Merge & dedup — stitch windows onto one timeline, remove the
- *       duplicate segments created by the overlaps.
- *   L6  Coverage / gap recovery — compare against VAD speech regions and
- *       re-transcribe any speech left uncovered. THIS fixes dropped captions.
- *   L7  Timestamp sanitation — sort, de-overlap, clamp, min-length.
- *   L8  Language consolidation — attach source language + build spans.
+ * Source-first flow (see docs/SOURCE_FIRST_CAPTION_PIPELINE.md): plan
+ * silence-aligned windows, request timed source words, merge overlapping word
+ * sequences, group readable captions, then verify speech coverage.
  */
 
 "use client";
@@ -29,6 +18,10 @@ import {
   mergeRegions,
   type SpeechRegion,
 } from "@/lib/audio-analysis";
+import {
+  buildSourceCaptionTrack,
+  type SourceTrackWord,
+} from "@/lib/source-caption-track";
 
 // ── Tunables ───────────────────────────────────────────────────────────
 const TARGET_WINDOW_S = 24; // preferred transcription window length
@@ -38,22 +31,16 @@ const WINDOW_OVERLAP_S = 0.8; // overlap between windows → no boundary loss
 const PARALLEL_CHUNKS = 3;
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1500;
-const MAX_WORDS_PER_CAPTION = 5;
 const MIN_CAPTION_S = 0.4;
 // Gap recovery
-const GAP_MIN_S = 2.0; // uncovered speech longer than this is recovered
+const GAP_MIN_S = 0.55; // recover short phrases while ignoring VAD transients
 const GAP_PAD_S = 0.4; // padding around a recovered clip
+const RECOVERY_WINDOW_S = 8;
+const RECOVERY_OVERLAP_S = 0.4;
 const RECOVERY_PASSES = 2;
+const MAX_UNRESOLVED_SPEECH_GAP_S = 3;
 
 type ProgressFn = (stage: string, progress: number, message: string) => void;
-
-interface WhisperSegment {
-  id?: number;
-  start: number;
-  end: number;
-  text: string;
-  language?: string;
-}
 
 interface Window {
   startTime: number;
@@ -68,6 +55,12 @@ interface WavInfo {
   headerSize: number;
   fmtChunk: Uint8Array; // bytes 20..36 of the source header
   isWav: boolean;
+}
+
+interface SourceWindowResult {
+  words: SourceTrackWord[];
+  language: string;
+  provider: string;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -93,7 +86,7 @@ export async function clientTranscribe(
 
   const warnings: string[] = [];
 
-  // ── L3: plan transcription windows ─────────────────────────────────
+  // Plan transcription windows.
   const hasVad = wavInfo.isWav && speechRegions.length > 0;
   const windows = hasVad
     ? planSilenceAlignedWindows(speechRegions, Math.min(duration, wavInfo.audioDuration))
@@ -104,7 +97,7 @@ export async function clientTranscribe(
       `duration ${duration.toFixed(1)}s, ${speechRegions.length} speech regions`
   );
 
-  // ── L4: transcribe windows in parallel ─────────────────────────────
+  // Transcribe windows in parallel.
   onProgress?.("transcribing", 8, "Transcribing with Whisper AI...");
 
   const perWindow = await transcribeWindows(
@@ -123,18 +116,24 @@ export async function clientTranscribe(
     }
   );
 
-  let captions: Caption[] = [];
+  const wordWindows: SourceTrackWord[][] = [];
+  const providers = new Set<string>();
   let failCount = 0;
   for (const r of perWindow) {
-    if (r) captions.push(...r);
+    if (r) {
+      wordWindows.push(r.words);
+      if (r.provider !== "unknown") providers.add(r.provider);
+    }
     else failCount++;
   }
   if (failCount > 0) {
     warnings.push(`${failCount} transcription window(s) failed after retries.`);
   }
+  if (providers.size > 0) {
+    warnings.push(`Timed source provider: ${[...providers].join(", ")}.`);
+  }
 
-  // ── L5: merge & dedup ──────────────────────────────────────────────
-  captions = dedupeCaptions(sortCaptions(captions));
+  let captions = buildSourceCaptionTrack(wordWindows);
 
   if (captions.length === 0 && windows.length > 0) {
     throw new Error(
@@ -142,7 +141,7 @@ export async function clientTranscribe(
     );
   }
 
-  // ── L11: hallucination / repetition verifier ───────────────────────
+  // Remove overlapping repetition artifacts.
   // Whisper loops on silence/music ("you you you", repeated phrases). Collapse
   // consecutive identical captions and record how many were removed.
   onProgress?.("verifying", 83, "Checking for repetition artifacts...");
@@ -153,7 +152,7 @@ export async function clientTranscribe(
     if (removed > 0) warnings.push(`Removed ${removed} repeated/looping caption(s).`);
   }
 
-  // ── L12: silence false-positive verifier ───────────────────────────
+  // Remove captions that do not intersect detected speech.
   // Drop captions that sit entirely in VAD-detected silence (hallucinations
   // Whisper emits over non-speech audio).
   if (hasVad) {
@@ -164,7 +163,7 @@ export async function clientTranscribe(
       warnings.push(`Removed ${removed} caption(s) with no matching speech.`);
   }
 
-  // ── L6: coverage / gap recovery ────────────────────────────────────
+  // Recover uncovered speech with short timed requests.
   if (hasVad) {
     for (let pass = 0; pass < RECOVERY_PASSES; pass++) {
       checkAborted(signal);
@@ -184,23 +183,24 @@ export async function clientTranscribe(
         `[Verify] Pass ${pass + 1}: ${gaps.length} uncovered speech gap(s)`
       );
 
-      const recovered = await recoverGaps(
+      const recoveredWindows = await recoverGaps(
         rawBytes,
         wavInfo,
         gaps,
         format,
         signal
       );
-      if (recovered.length === 0) break;
-      captions = dedupeCaptions(sortCaptions([...captions, ...recovered]));
+      if (recoveredWindows.length === 0) break;
+      wordWindows.push(...recoveredWindows);
+      captions = buildSourceCaptionTrack(wordWindows);
     }
   }
 
-  // ── L7: timestamp sanitation ───────────────────────────────────────
+  // Clamp provider timestamps to media bounds.
   onProgress?.("verifying", 92, "Aligning timestamps...");
   captions = sanitizeTimestamps(captions, duration);
 
-  // ── L13: final integrity verifier ──────────────────────────────────
+  // Audit the completed source track.
   // Independent audit of the finished track: ordering, overlaps, bounds,
   // empty text, and speech-rate anomalies. Reports issues; never silent.
   onProgress?.("verifying", 94, "Verifying caption integrity...");
@@ -212,16 +212,38 @@ export async function clientTranscribe(
     `[Verify] Integrity: ${integrity.ok ? "OK" : "issues"} — ${integrity.issues.length} issue(s)`
   );
 
-  // ── L8: language consolidation + coverage stats ────────────────────
+  // Consolidate language diagnostics and coverage statistics.
   const detectedLanguage = dominantLanguage(captions);
   const languageSpans = buildLanguageSpans(captions);
   const coverage = hasVad
     ? computeCoverage(speechRegions, captions)
     : undefined;
+  const unresolvedSpeech = hasVad
+    ? findUncoveredSpeech(
+        speechRegions,
+        captions.map((caption) => ({
+          start: caption.start,
+          end: caption.end,
+        })),
+        0.05
+      )
+    : [];
+  const longestUnresolvedGap = unresolvedSpeech.reduce(
+    (longest, gap) => Math.max(longest, gap.end - gap.start),
+    0
+  );
 
   if (coverage !== undefined && coverage < 0.9) {
     warnings.push(
       `Only ${Math.round(coverage * 100)}% of detected speech was captioned.`
+    );
+  }
+
+  if (longestUnresolvedGap >= MAX_UNRESOLVED_SPEECH_GAP_S) {
+    const coveragePercent = Math.round((coverage ?? 0) * 100);
+    throw new Error(
+      `Could not reliably caption ${longestUnresolvedGap.toFixed(1)}s of detected speech ` +
+        `after recovery (${coveragePercent}% coverage). Please retry or use a clearer audio source.`
     );
   }
 
@@ -244,7 +266,7 @@ export async function clientTranscribe(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L3 — WINDOW PLANNING
+// WINDOW PLANNING
 // ═══════════════════════════════════════════════════════════════════════
 
 /** Cut windows only at silences between speech regions, with overlap. */
@@ -324,7 +346,7 @@ function nearestCut(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L4 — PARALLEL TRANSCRIPTION
+// PARALLEL TRANSCRIPTION
 // ═══════════════════════════════════════════════════════════════════════
 
 async function transcribeWindows(
@@ -334,8 +356,10 @@ async function transcribeWindows(
   format: string,
   signal: AbortSignal | undefined,
   onTick: (done: number, total: number, langs: number) => void
-): Promise<(Caption[] | null)[]> {
-  const results: (Caption[] | null)[] = new Array(windows.length).fill(null);
+): Promise<(SourceWindowResult | null)[]> {
+  const results: (SourceWindowResult | null)[] = new Array(windows.length).fill(
+    null
+  );
   const langs = new Set<string>();
   let done = 0;
 
@@ -352,7 +376,7 @@ async function transcribeWindows(
       const s = settled[j];
       done++;
       if (s.status === "fulfilled" && s.value) {
-        results[w.index] = s.value.captions;
+        results[w.index] = s.value;
         if (s.value.language && s.value.language !== "unknown")
           langs.add(s.value.language);
       } else {
@@ -375,9 +399,11 @@ async function transcribeWindow(
   win: Window,
   format: string,
   signal?: AbortSignal
-): Promise<{ captions: Caption[]; language: string } | null> {
+): Promise<SourceWindowResult | null> {
   const clip = buildClip(rawBytes, wavInfo, win.startTime, win.endTime, format);
-  if (!clip || clip.length === 0) return { captions: [], language: "unknown" };
+  if (!clip || clip.length === 0) {
+    return { words: [], language: "unknown", provider: "unknown" };
+  }
   const base64 = uint8ArrayToBase64(clip);
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
@@ -396,23 +422,30 @@ async function transcribeWindow(
 
       if (!response.ok) {
         const err = await response.json().catch(() => ({}));
-        throw new Error((err as { error?: string }).error || `Status ${response.status}`);
+        const message =
+          (err as { error?: string }).error || `Status ${response.status}`;
+        if (response.status >= 400 && response.status < 500) {
+          console.warn(
+            `[Whisper] Window ${win.index + 1} stopped: ${message}`
+          );
+          return null;
+        }
+        throw new Error(message);
       }
 
       const data = await response.json();
-      const segments: WhisperSegment[] = data.segments || [];
-      const text = (data.text || "").trim();
       const language = data.language || "unknown";
+      const provider = data.provider || "unknown";
+      const words = parseTimedWords(data.words, language);
 
-      let caps: Caption[];
-      if (data.hasSegments && segments.length > 0) {
-        caps = segmentsToCaptions(segments, win.startTime, win.endTime, language);
-      } else if (text) {
-        caps = distributeText(text, win.startTime, win.endTime, language);
-      } else {
-        caps = [];
+      if (words.length > 0) {
+        return { words, language, provider };
       }
-      return { captions: caps, language };
+
+      console.warn(
+        `[Whisper] Window ${win.index + 1} returned no timed segments`
+      );
+      return null;
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       console.warn(
@@ -428,7 +461,7 @@ async function transcribeWindow(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L6 — GAP RECOVERY
+// GAP RECOVERY
 // ═══════════════════════════════════════════════════════════════════════
 
 async function recoverGaps(
@@ -437,14 +470,22 @@ async function recoverGaps(
   gaps: SpeechRegion[],
   format: string,
   signal?: AbortSignal
-): Promise<Caption[]> {
-  const windows: Window[] = gaps.map((g, i) => ({
-    startTime: Math.max(0, g.start - GAP_PAD_S),
-    endTime: Math.min(wavInfo.audioDuration, g.end + GAP_PAD_S),
-    index: i,
-  }));
+): Promise<SourceTrackWord[][]> {
+  const windows: Window[] = [];
+  let index = 0;
+  for (const gap of gaps) {
+    const regionStart = Math.max(0, gap.start - GAP_PAD_S);
+    const regionEnd = Math.min(wavInfo.audioDuration, gap.end + GAP_PAD_S);
+    let cursor = regionStart;
+    while (cursor < regionEnd - 0.05) {
+      const endTime = Math.min(cursor + RECOVERY_WINDOW_S, regionEnd);
+      windows.push({ startTime: cursor, endTime, index: index++ });
+      if (endTime >= regionEnd) break;
+      cursor = Math.max(cursor + 0.1, endTime - RECOVERY_OVERLAP_S);
+    }
+  }
 
-  const recovered: Caption[] = [];
+  const recovered: SourceTrackWord[][] = [];
   for (let batch = 0; batch < windows.length; batch += PARALLEL_CHUNKS) {
     checkAborted(signal);
     const slice = windows.slice(batch, batch + PARALLEL_CHUNKS);
@@ -452,7 +493,7 @@ async function recoverGaps(
       slice.map((w) => transcribeWindow(rawBytes, wavInfo, w, format, signal))
     );
     for (const s of settled) {
-      if (s.status === "fulfilled" && s.value) recovered.push(...s.value.captions);
+      if (s.status === "fulfilled" && s.value) recovered.push(s.value.words);
     }
     if (batch + PARALLEL_CHUNKS < windows.length) await sleep(250);
   }
@@ -460,95 +501,59 @@ async function recoverGaps(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// SEGMENTS → CAPTIONS
+// PROVIDER RESPONSE → TIMED WORDS
 // ═══════════════════════════════════════════════════════════════════════
 
-function segmentsToCaptions(
-  segments: WhisperSegment[],
-  winStart: number,
-  winEnd: number,
+function parseTimedWords(
+  input: unknown,
   language: string
-): Caption[] {
-  const captions: Caption[] = [];
-  for (const seg of segments) {
-    const text = (seg.text || "").trim();
-    if (!text) continue;
-    // Whisper occasionally emits ghost segments slightly outside the window.
-    const s = clamp(seg.start, winStart - 0.5, winEnd + 0.5);
-    const e = clamp(seg.end, s, winEnd + 0.5);
+): SourceTrackWord[] {
+  if (!Array.isArray(input)) return [];
 
-    const words = text.split(/\s+/);
-    if (words.length <= MAX_WORDS_PER_CAPTION) {
-      captions.push({ index: 0, start: s, end: e, text, lang: language });
-    } else {
-      const dur = Math.max(e - s, 0.5);
-      const pieces = chunkWords(words, MAX_WORDS_PER_CAPTION);
-      for (let i = 0; i < pieces.length; i++) {
-        captions.push({
-          index: 0,
-          start: round2(s + (i / pieces.length) * dur),
-          end: round2(s + ((i + 1) / pieces.length) * dur),
-          text: pieces[i],
-          lang: language,
-        });
-      }
+  return input.flatMap((value) => {
+    if (!value || typeof value !== "object") return [];
+    const word = value as {
+      text?: unknown;
+      word?: unknown;
+      start?: unknown;
+      end?: unknown;
+      language?: unknown;
+    };
+    const text =
+      typeof word.text === "string"
+        ? word.text.trim()
+        : typeof word.word === "string"
+          ? word.word.trim()
+          : "";
+    if (
+      !text ||
+      typeof word.start !== "number" ||
+      !Number.isFinite(word.start) ||
+      typeof word.end !== "number" ||
+      !Number.isFinite(word.end) ||
+      word.end < word.start
+    ) {
+      return [];
     }
-  }
-  return captions;
-}
 
-function distributeText(
-  text: string,
-  winStart: number,
-  winEnd: number,
-  language: string
-): Caption[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  const dur = Math.max(winEnd - winStart, 0.5);
-  const pieces = chunkWords(trimmed.split(/\s+/), MAX_WORDS_PER_CAPTION);
-  const captions: Caption[] = [];
-  for (let i = 0; i < pieces.length; i++) {
-    const start = winStart + (i / pieces.length) * dur;
-    const end = winStart + ((i + 1) / pieces.length) * dur;
-    captions.push({
-      index: 0,
-      start: round2(start),
-      end: round2(Math.max(end, start + MIN_CAPTION_S)),
-      text: pieces[i],
-      lang: language,
-    });
-  }
-  return captions;
+    return [
+      {
+        text,
+        start: word.start,
+        end: word.end,
+        language:
+          typeof word.language === "string" ? word.language : language,
+      },
+    ];
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L5 — MERGE / DEDUP  &  L7 — SANITATION
+// TIMESTAMP SANITATION
 // ═══════════════════════════════════════════════════════════════════════
 
 function sortCaptions(caps: Caption[]): Caption[] {
   return [...caps].sort((a, b) => a.start - b.start || a.end - b.end);
-}
-
-/** Remove near-duplicate segments produced by overlapping windows. */
-function dedupeCaptions(caps: Caption[]): Caption[] {
-  const out: Caption[] = [];
-  for (const cur of caps) {
-    let duplicate = false;
-    // Only compare against recent kept captions (timeline is sorted).
-    for (let k = out.length - 1; k >= 0 && k >= out.length - 6; k--) {
-      const prev = out[k];
-      if (prev.end < cur.start - 1.5) break; // too far back to overlap
-      if (timeIoU(prev, cur) > 0.45 && textSimilar(prev.text, cur.text)) {
-        duplicate = true;
-        // keep the longer-duration one
-        if (cur.end - cur.start > prev.end - prev.start) out[k] = cur;
-        break;
-      }
-    }
-    if (!duplicate) out.push(cur);
-  }
-  return out;
 }
 
 function sanitizeTimestamps(caps: Caption[], duration: number): Caption[] {
@@ -557,46 +562,43 @@ function sanitizeTimestamps(caps: Caption[], duration: number): Caption[] {
   for (let i = 0; i < sorted.length; i++) {
     let { start, end } = sorted[i];
     start = clamp(start, 0, duration);
-    end = clamp(end, start + MIN_CAPTION_S, duration + 0.5);
-    // No overlap with the next caption's start.
     const next = sorted[i + 1];
-    if (next && end > next.start) end = Math.max(start + MIN_CAPTION_S, next.start);
-    if (end <= start) end = start + MIN_CAPTION_S;
+    const nextStart = next ? clamp(next.start, 0, duration) : duration;
+    const hardEnd = Math.max(start, Math.min(duration, nextStart));
+    end = clamp(end, start, hardEnd);
+    if (end - start < MIN_CAPTION_S && hardEnd - start >= MIN_CAPTION_S) {
+      end = start + MIN_CAPTION_S;
+    }
     out.push({ ...sorted[i], start: round2(start), end: round2(end) });
   }
   return out;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L11 — HALLUCINATION / REPETITION VERIFIER
+// HALLUCINATION / REPETITION CHECK
 // ═══════════════════════════════════════════════════════════════════════
 
-/** Collapse consecutive identical captions (Whisper repetition loops). */
+/** Remove overlapping or immediately adjacent identical provider artifacts. */
 function removeRepetitions(caps: Caption[]): Caption[] {
   const out: Caption[] = [];
-  let runText = "";
-  let runCount = 0;
   for (const c of caps) {
     const norm = normalize(c.text);
     const prev = out[out.length - 1];
-    if (prev && norm && normalize(prev.text) === norm) {
-      // Same phrase back-to-back → extend the previous caption's time, drop dup.
-      prev.end = Math.max(prev.end, c.end);
-      runCount++;
-      // A phrase repeating 4+ times in a row is almost certainly a hallucination
-      // loop; the single merged caption already represents it.
-      if (norm === runText && runCount >= 4) continue;
+    if (
+      prev &&
+      norm &&
+      normalize(prev.text) === norm &&
+      c.start - prev.end <= 0.35
+    ) {
       continue;
     }
-    runText = norm;
-    runCount = 1;
     out.push({ ...c });
   }
   return out;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L12 — SILENCE FALSE-POSITIVE VERIFIER
+// SILENCE FALSE-POSITIVE CHECK
 // ═══════════════════════════════════════════════════════════════════════
 
 /** Drop captions that fall entirely in VAD silence (no nearby speech). */
@@ -617,7 +619,7 @@ function removeSilenceFalsePositives(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L13 — FINAL INTEGRITY VERIFIER
+// FINAL INTEGRITY CHECK
 // ═══════════════════════════════════════════════════════════════════════
 
 interface IntegrityReport {
@@ -659,7 +661,7 @@ function verifyIntegrity(caps: Caption[], duration: number): IntegrityReport {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// L8 — LANGUAGE CONSOLIDATION & COVERAGE
+// LANGUAGE CONSOLIDATION & COVERAGE
 // ═══════════════════════════════════════════════════════════════════════
 
 function dominantLanguage(caps: Caption[]): string {
@@ -789,41 +791,12 @@ function buildClip(
 // UTILITIES
 // ═══════════════════════════════════════════════════════════════════════
 
-function chunkWords(words: string[], size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < words.length; i += size) {
-    out.push(words.slice(i, i + size).join(" "));
-  }
-  return out;
-}
-
-function timeIoU(a: Caption, b: Caption): number {
-  const inter = Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
-  const union = Math.max(a.end, b.end) - Math.min(a.start, b.start);
-  return union > 0 ? inter / union : 0;
-}
-
 function normalize(text: string): string {
   return text
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/** Token-Jaccard similarity; treats containment as a match too. */
-function textSimilar(a: string, b: string): boolean {
-  const na = normalize(a);
-  const nb = normalize(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  if (na.includes(nb) || nb.includes(na)) return true;
-  const ta = new Set(na.split(" "));
-  const tb = new Set(nb.split(" "));
-  let inter = 0;
-  for (const t of ta) if (tb.has(t)) inter++;
-  const union = ta.size + tb.size - inter;
-  return union > 0 && inter / union >= 0.6;
 }
 
 function clamp(v: number, lo: number, hi: number): number {

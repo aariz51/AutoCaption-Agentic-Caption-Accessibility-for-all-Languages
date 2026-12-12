@@ -2,8 +2,14 @@
 
 import { useRef, useEffect, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { CircleHelp, ShieldCheck, TriangleAlert } from "lucide-react";
 import type { Caption } from "@/lib/caption-engine";
 import { formatTimestamp } from "@/lib/caption-engine";
+import { buildCaptionQualitySummary } from "@/lib/caption-quality";
+import {
+  enforceRealtimePlayback,
+  readPresentedMediaTime,
+} from "@/lib/media-sync";
 import {
   type CaptionStyleConfig,
   GENERATION_DEFAULT_STYLE,
@@ -24,6 +30,8 @@ interface StudioEditorProps {
     style: CaptionStyleConfig
   ) => void;
   isPremium?: boolean;
+  qualityCoverage?: number;
+  qualityWarnings?: string[];
 }
 
 type SidebarTab = "captions" | "settings";
@@ -74,6 +82,8 @@ export function StudioEditor({
   onReset,
   onExport,
   isPremium = false,
+  qualityCoverage,
+  qualityWarnings = [],
 }: StudioEditorProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoContainerRef = useRef<HTMLDivElement>(null);
@@ -99,8 +109,19 @@ export function StudioEditor({
     width: 320,
   });
   const wasPlayingBeforeSeek = useRef(false);
+  const seekingRef = useRef(false);
   const seekTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reloadAttemptRef = useRef(0);
+  const quality = buildCaptionQualitySummary(
+    qualityCoverage,
+    qualityWarnings
+  );
+  const QualityIcon =
+    quality.level === "verified"
+      ? ShieldCheck
+      : quality.level === "review"
+        ? TriangleAlert
+        : CircleHelp;
 
   // ── Retry play with exponential backoff ────────────────────────────
   const retryPlay = useCallback(function playWithRetry(
@@ -108,6 +129,7 @@ export function StudioEditor({
     attempt = 0
   ) {
     const maxAttempts = 5;
+    enforceRealtimePlayback(v);
     const playPromise = v.play();
     if (playPromise) {
       playPromise.catch((err) => {
@@ -125,6 +147,7 @@ export function StudioEditor({
           // un-mute from the volume control (never silently trap audio off).
           setIsMuted(true);
           v.muted = true;
+          enforceRealtimePlayback(v);
           v.play().catch(() => {});
         }
       });
@@ -136,19 +159,76 @@ export function StudioEditor({
     const video = videoRef.current;
     if (!video) return;
 
+    let videoFrameRequest: number | null = null;
+    let animationFrameRequest: number | null = null;
+
+    const cancelFrameClock = () => {
+      if (
+        videoFrameRequest !== null &&
+        typeof video.cancelVideoFrameCallback === "function"
+      ) {
+        video.cancelVideoFrameCallback(videoFrameRequest);
+      }
+      if (animationFrameRequest !== null) {
+        cancelAnimationFrame(animationFrameRequest);
+      }
+      videoFrameRequest = null;
+      animationFrameRequest = null;
+    };
+
+    const scheduleFrameClock = () => {
+      cancelFrameClock();
+      if (video.paused || video.ended) return;
+
+      if (typeof video.requestVideoFrameCallback === "function") {
+        const onVideoFrame: VideoFrameRequestCallback = (_now, metadata) => {
+          if (!seekingRef.current) {
+            setCurrentTime(readPresentedMediaTime(video, metadata));
+          }
+          if (!video.paused && !video.ended) {
+            videoFrameRequest = video.requestVideoFrameCallback(onVideoFrame);
+          }
+        };
+        videoFrameRequest = video.requestVideoFrameCallback(onVideoFrame);
+        return;
+      }
+
+      const onAnimationFrame = () => {
+        if (!seekingRef.current) setCurrentTime(video.currentTime);
+        if (!video.paused && !video.ended) {
+          animationFrameRequest = requestAnimationFrame(onAnimationFrame);
+        }
+      };
+      animationFrameRequest = requestAnimationFrame(onAnimationFrame);
+    };
+
     const onTime = () => {
-      if (!isSeeking) setCurrentTime(video.currentTime);
+      if (!seekingRef.current) setCurrentTime(video.currentTime);
     };
     const onDur = () => {
+      enforceRealtimePlayback(video);
       setDuration(video.duration || 0);
+      setCurrentTime(video.currentTime || 0);
       if (video.videoWidth && video.videoHeight) {
         setVideoAspectRatio(`${video.videoWidth} / ${video.videoHeight}`);
       }
     };
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
-    const onSeeking = () => setIsSeeking(true);
+    const onPlay = () => {
+      enforceRealtimePlayback(video);
+      setIsPlaying(true);
+      scheduleFrameClock();
+    };
+    const onPause = () => {
+      cancelFrameClock();
+      setCurrentTime(video.currentTime);
+      setIsPlaying(false);
+    };
+    const onSeeking = () => {
+      seekingRef.current = true;
+      setIsSeeking(true);
+    };
     const onSeeked = () => {
+      seekingRef.current = false;
       setIsSeeking(false);
       setCurrentTime(video.currentTime);
       // Clear the timeout if seek completed normally
@@ -163,12 +243,14 @@ export function StudioEditor({
       }
     };
     const onCanPlay = () => {
+      enforceRealtimePlayback(video);
       // If we were waiting to play after a seek, try now
       if (wasPlayingBeforeSeek.current) {
         wasPlayingBeforeSeek.current = false;
         retryPlay(video);
       }
     };
+    const onRateChange = () => enforceRealtimePlayback(video);
     const onError = (e: Event) => {
       const mediaError = (e.target as HTMLVideoElement)?.error;
       // Use warn (NOT error) so Next.js's dev error overlay never pops up and
@@ -178,6 +260,7 @@ export function StudioEditor({
         mediaError?.code,
         mediaError?.message || ""
       );
+      seekingRef.current = false;
       setIsSeeking(false);
 
       // Attempt a one-time recovery: a NETWORK/demuxer read error is often a
@@ -212,13 +295,19 @@ export function StudioEditor({
     video.addEventListener("seeking", onSeeking);
     video.addEventListener("seeked", onSeeked);
     video.addEventListener("canplay", onCanPlay);
+    video.addEventListener("ratechange", onRateChange);
     video.addEventListener("error", onError);
 
+    enforceRealtimePlayback(video);
     if (video.readyState >= 1 && video.duration) {
-      setDuration(video.duration);
+      onDur();
+    }
+    if (!video.paused && !video.ended) {
+      scheduleFrameClock();
     }
 
     return () => {
+      cancelFrameClock();
       video.removeEventListener("timeupdate", onTime);
       video.removeEventListener("loadedmetadata", onDur);
       video.removeEventListener("play", onPlay);
@@ -226,9 +315,10 @@ export function StudioEditor({
       video.removeEventListener("seeking", onSeeking);
       video.removeEventListener("seeked", onSeeked);
       video.removeEventListener("canplay", onCanPlay);
+      video.removeEventListener("ratechange", onRateChange);
       video.removeEventListener("error", onError);
     };
-  }, [videoUrl, isSeeking, retryPlay]);
+  }, [videoUrl, retryPlay]);
 
   // ── Active caption detection ───────────────────────────────────────
   const currentCaption = captions.find(
@@ -307,6 +397,7 @@ export function StudioEditor({
       // force resume after 3 seconds
       if (seekTimeoutRef.current) clearTimeout(seekTimeoutRef.current);
       seekTimeoutRef.current = setTimeout(() => {
+        seekingRef.current = false;
         setIsSeeking(false);
         if (wasPlayingBeforeSeek.current) {
           wasPlayingBeforeSeek.current = false;
@@ -781,12 +872,23 @@ export function StudioEditor({
           <div className={`studio-caption-list ${mobileTab === "captions" ? "mobile-visible" : ""}`}>
             <div className="studio-caption-list-header">
               <h3>Captions ({captions.length})</h3>
+              <div
+                className={`studio-quality-status ${quality.level}`}
+                title={quality.detail}
+                aria-label={`${quality.label}. ${quality.detail}`}
+              >
+                <QualityIcon aria-hidden="true" size={14} strokeWidth={2} />
+                <span>{quality.label}</span>
+              </div>
             </div>
             <div className="studio-caption-items">
               {captions.map((caption) => (
                 <div
                   key={caption.index}
                   id={`studio-cap-${caption.index}`}
+                  data-caption-index={caption.index}
+                  data-caption-start={caption.start}
+                  data-caption-end={caption.end}
                   className={`studio-caption-item ${
                     currentCaption?.index === caption.index ? "active" : ""
                   }`}

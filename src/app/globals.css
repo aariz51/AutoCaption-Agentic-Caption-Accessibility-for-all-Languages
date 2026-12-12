@@ -783,6 +783,10 @@
 .studio-caption-list-header {
   padding: 8px 16px;
   border-bottom: 1px solid rgba(0,0,0,0.06);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 .studio-caption-list-header h3 {
   font-size: 13px;
@@ -790,6 +794,19 @@
   color: #666;
   font-family: var(--font-sans);
 }
+.studio-quality-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.studio-quality-status.verified { color: #137a4b; }
+.studio-quality-status.review { color: #a75b00; }
+.studio-quality-status.unmeasured { color: #777; }
 .studio-caption-items {
   overflow-y: auto;
   scrollbar-width: thin;

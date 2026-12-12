@@ -106,10 +106,10 @@ ABSOLUTE RULES — VIOLATION IS UNACCEPTABLE:
 
 7. OUTPUT FORMAT:
    - UPPERCASE Latin letters only (A-Z, spaces, basic punctuation)
-   - Return ONLY the numbered list
-   - SAME number of lines as input — no more, no less
-   - Keep exact timestamp format: NUMBER. [TIMESTAMPs] TEXT
-   - NO explanations, NO notes, NO comments
+   - Input is a JSON array containing stable caption IDs and text
+   - Return ONLY a valid JSON array of objects shaped {"id": NUMBER, "text": "TRANSLATION"}
+   - Return every input ID exactly once; never invent, omit, or reorder IDs
+   - Do not return timestamps, markdown, explanations, notes, or comments
 
 Convert ALL of the following to Roman Urdu:
 
@@ -142,10 +142,10 @@ ABSOLUTE RULES — VIOLATION IS UNACCEPTABLE:
 2. DO NOT ADD ANY EXTRA WORDS — only translate what is given
 
 3. OUTPUT FORMAT:
-   - Return ONLY the numbered list
-   - SAME number of lines as input — no more, no less
-   - Keep exact timestamp format: NUMBER. [TIMESTAMPs] TEXT
-   - NO explanations, NO notes, NO comments
+   - Input is a JSON array containing stable caption IDs and text
+   - Return ONLY a valid JSON array of objects shaped {"id": NUMBER, "text": "TRANSLATION"}
+   - Return every input ID exactly once; never invent, omit, or reorder IDs
+   - Do not return timestamps, markdown, explanations, notes, or comments
 
 Translate ALL of the following to English:
 
@@ -173,14 +173,22 @@ ABSOLUTE RULES — VIOLATION IS UNACCEPTABLE:
 4. DO NOT ADD ANY EXTRA WORDS — only translate what is given
 
 5. OUTPUT FORMAT:
-   - Return ONLY the numbered list
-   - SAME number of lines as input — no more, no less
-   - Keep exact timestamp format: NUMBER. [TIMESTAMPs] TEXT
-   - NO explanations, NO notes, NO comments
+   - Input is a JSON array containing stable caption IDs and text
+   - Return ONLY a valid JSON array of objects shaped {"id": NUMBER, "text": "TRANSLATION"}
+   - Return every input ID exactly once; never invent, omit, or reorder IDs
+   - Do not return timestamps, markdown, explanations, notes, or comments
 
 Translate ALL of the following to ${langConfig.name}:
 
 ${inputText}`;
+}
+
+export function buildTranslationInput(
+  captions: { index: number; text: string; start?: number; end?: number }[]
+): string {
+  return JSON.stringify(
+    captions.map((caption) => ({ id: caption.index, text: caption.text }))
+  );
 }
 
 /**
@@ -216,6 +224,22 @@ export function parseTranslationResponse(
   responseText: string,
   targetLanguage: string
 ): { index: number; start: number; end: number; text: string }[] {
+  const structured = parseStructuredTranslations(responseText);
+  if (structured) {
+    const byId = new Map<number, string | null>();
+    for (const item of structured) {
+      byId.set(item.id, byId.has(item.id) ? null : item.text);
+    }
+    return originalCaptions.map((original) => ({
+      ...original,
+      text: normalizeTargetText(
+        byId.get(original.index) || original.text,
+        targetLanguage,
+        original.text
+      ),
+    }));
+  }
+
   const lines = responseText
     .trim()
     .split("\n")
@@ -231,12 +255,7 @@ export function parseTranslationResponse(
         let text = match[1].trim();
         text = text.replace(/\[\d+\.\d+s\s*-\s*\d+\.\d+s\]/g, "").trim();
 
-        if (targetLanguage === "roman_urdu" && containsNonLatin(text)) {
-          text = forceRomanScript(text);
-        }
-        if (targetLanguage === "roman_urdu") {
-          text = text.toUpperCase();
-        }
+        text = normalizeTargetText(text, targetLanguage, original.text);
 
         return {
           index: original.index || idx + 1,
@@ -250,21 +269,14 @@ export function parseTranslationResponse(
     // Fallback: use position
     if (lines[idx]) {
       let text = lines[idx].replace(/^\d+\.?\s*(?:\[.*?\]\s*)?/, "").trim();
-      if (targetLanguage === "roman_urdu" && containsNonLatin(text)) {
-        text = forceRomanScript(text);
-      }
-      if (targetLanguage === "roman_urdu") {
-        text = text.toUpperCase();
-      }
+      text = normalizeTargetText(text, targetLanguage, original.text);
       return {
         index: original.index || idx + 1,
         start: original.start,
         end: original.end,
         text:
           text ||
-          (targetLanguage === "roman_urdu"
-            ? forceRomanScript(original.text)
-            : original.text),
+          normalizeTargetText(original.text, targetLanguage, original.text),
       };
     }
 
@@ -273,10 +285,216 @@ export function parseTranslationResponse(
       index: original.index || idx + 1,
       start: original.start,
       end: original.end,
-      text:
-        targetLanguage === "roman_urdu"
-          ? forceRomanScript(original.text)
-          : original.text,
+      text: normalizeTargetText(original.text, targetLanguage, original.text),
     };
   });
+}
+
+export function parseTranslationResponseResult(
+  originalCaptions: { index: number; start: number; end: number; text: string }[],
+  responseText: string,
+  targetLanguage: string
+): {
+  captions: { index: number; start: number; end: number; text: string }[];
+  complete: boolean;
+  invalidIds: number[];
+} {
+  const items = parseStructuredTranslations(responseText);
+  if (!items) {
+    return {
+      captions: parseTranslationResponse(
+        originalCaptions,
+        responseText,
+        targetLanguage
+      ),
+      complete: false,
+      invalidIds: originalCaptions.map((caption) => caption.index),
+    };
+  }
+
+  const expectedIds = new Set(originalCaptions.map((caption) => caption.index));
+  const counts = new Map<number, number>();
+  const translatedById = new Map<number, string>();
+  let hasUnknownId = false;
+
+  for (const item of items) {
+    if (!expectedIds.has(item.id)) {
+      hasUnknownId = true;
+      continue;
+    }
+    counts.set(item.id, (counts.get(item.id) || 0) + 1);
+    translatedById.set(item.id, item.text);
+  }
+
+  const invalidIds = originalCaptions
+    .filter((caption) => {
+      const text = translatedById.get(caption.index) || "";
+      return (
+        counts.get(caption.index) !== 1 ||
+        !text.trim() ||
+        hasImplausibleLengthChange(caption.text, text) ||
+        (targetLanguage === "roman_urdu" &&
+          (containsNonLatin(text) || looksLikeEnglishInsteadOfRomanUrdu(text)))
+      );
+    })
+    .map((caption) => caption.index);
+
+  return {
+    captions: parseTranslationResponse(
+      originalCaptions,
+      responseText,
+      targetLanguage
+    ),
+    complete:
+      !hasUnknownId &&
+      invalidIds.length === 0 &&
+      items.length === originalCaptions.length,
+    invalidIds,
+  };
+}
+
+function hasImplausibleLengthChange(source: string, target: string): boolean {
+  const sourceCount = countWords(source);
+  const targetCount = countWords(target);
+  if (sourceCount === 0 || targetCount === 0) return true;
+
+  const maximum =
+    sourceCount <= 2 ? sourceCount + 2 : Math.ceil(sourceCount * 1.8);
+  if (targetCount > maximum) return true;
+
+  const minimum = sourceCount >= 5 ? Math.floor(sourceCount * 0.4) : 1;
+  return targetCount < minimum;
+}
+
+function countWords(text: string): number {
+  return text.trim().split(/\s+/u).filter(Boolean).length;
+}
+
+function looksLikeEnglishInsteadOfRomanUrdu(text: string): boolean {
+  const tokens = text.toUpperCase().match(/[A-Z]+/g) || [];
+  if (tokens.length === 0) return false;
+
+  const englishWords = new Set([
+    "AGAIN",
+    "AND",
+    "AT",
+    "BEEN",
+    "DIFFERENCE",
+    "FOR",
+    "HAS",
+    "HAVE",
+    "IMPORTANT",
+    "IT",
+    "LOOK",
+    "OF",
+    "ON",
+    "RUNNING",
+    "THAT",
+    "THE",
+    "THESE",
+    "THING",
+    "THIS",
+    "TO",
+    "VERY",
+    "WEIGHS",
+    "WILL",
+    "YOU",
+  ]);
+  const romanUrduWords = new Set([
+    "AAJ",
+    "AAP",
+    "ACHA",
+    "AGAR",
+    "ANDAR",
+    "APNE",
+    "APNI",
+    "AUR",
+    "BOHAT",
+    "DEKHO",
+    "EK",
+    "FARQ",
+    "GAYA",
+    "GAYI",
+    "HAI",
+    "HAIN",
+    "HUM",
+    "IN",
+    "ISKE",
+    "ISKO",
+    "JAB",
+    "JO",
+    "KA",
+    "KARNA",
+    "KARNI",
+    "KE",
+    "KI",
+    "KO",
+    "LAGANA",
+    "LAGAYA",
+    "MEIN",
+    "NAHI",
+    "PAR",
+    "RAAT",
+    "SAATH",
+    "TOU",
+    "UPAR",
+    "WOH",
+    "YEH",
+  ]);
+
+  const englishCount = tokens.filter((token) => englishWords.has(token)).length;
+  const romanUrduCount = tokens.filter((token) =>
+    romanUrduWords.has(token)
+  ).length;
+
+  if (tokens.length <= 2) {
+    return englishCount === tokens.length && romanUrduCount === 0;
+  }
+  return englishCount >= 2 && englishCount > romanUrduCount;
+}
+
+function parseStructuredTranslations(
+  responseText: string
+): { id: number; text: string }[] | null {
+  let cleaned = responseText.trim();
+  if (cleaned.startsWith("```json")) cleaned = cleaned.slice(7);
+  else if (cleaned.startsWith("```")) cleaned = cleaned.slice(3);
+  if (cleaned.endsWith("```")) cleaned = cleaned.slice(0, -3);
+
+  try {
+    const parsed = JSON.parse(cleaned.trim()) as unknown;
+    const items = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && "translations" in parsed
+        ? (parsed as { translations?: unknown }).translations
+        : null;
+    if (!Array.isArray(items)) return null;
+
+    return items
+      .filter(
+        (item): item is { id: number; text: string } =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as { id?: unknown }).id === "number" &&
+          typeof (item as { text?: unknown }).text === "string" &&
+          (item as { text: string }).text.trim().length > 0
+      )
+      .map((item) => ({ id: item.id, text: item.text.trim() }));
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTargetText(
+  text: string,
+  targetLanguage: string,
+  fallbackText: string
+): string {
+  let normalized = text.trim();
+  if (targetLanguage === "roman_urdu" && containsNonLatin(normalized)) {
+    normalized = fallbackText.trim();
+  }
+  return targetLanguage === "roman_urdu"
+    ? normalized.toUpperCase()
+    : normalized;
 }

@@ -70,6 +70,8 @@ export interface SavedSession {
   captions: { index: number; start: number; end: number; text: string }[];
   targetLanguage: string;
   videoBlob: Blob;
+  coverage?: number;
+  warnings: string[];
 }
 
 /**
@@ -78,12 +80,15 @@ export interface SavedSession {
 export async function saveSession(
   captions: { index: number; start: number; end: number; text: string }[],
   videoFile: File | Blob,
-  targetLanguage: string
+  targetLanguage: string,
+  quality?: { coverage?: number; warnings?: string[] }
 ): Promise<void> {
   try {
     await dbPut("captions", JSON.stringify(captions));
     await dbPut("videoBlob", videoFile);
     await dbPut("targetLanguage", targetLanguage);
+    await dbPut("coverage", quality?.coverage);
+    await dbPut("warnings", quality?.warnings ?? []);
     await dbPut("timestamp", Date.now());
     console.log(
       `[Session] Saved: ${captions.length} captions, ${(videoFile.size / (1024 * 1024)).toFixed(1)}MB video`
@@ -108,6 +113,8 @@ export async function restoreSession(): Promise<SavedSession | null> {
     const captionsJson = await dbGet<string>("captions");
     const videoBlob = await dbGet<Blob>("videoBlob");
     const targetLanguage = await dbGet<string>("targetLanguage");
+    const coverage = await dbGet<number>("coverage");
+    const warnings = await dbGet<string[]>("warnings");
 
     if (!captionsJson || !videoBlob) {
       return null;
@@ -126,6 +133,8 @@ export async function restoreSession(): Promise<SavedSession | null> {
       captions,
       targetLanguage: targetLanguage || "roman_urdu",
       videoBlob,
+      coverage,
+      warnings: Array.isArray(warnings) ? warnings : [],
     };
   } catch (err) {
     console.warn("[Session] Restore failed:", err);

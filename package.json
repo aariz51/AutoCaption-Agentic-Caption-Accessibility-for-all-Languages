@@ -27,6 +27,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check": "npm run lint && npm run typecheck && npm run build",
     "seo:audit": "node scripts/seo-audit.mjs",
@@ -66,6 +67,7 @@
     "eslint-config-next": "16.2.1",
     "googleapis": "^173.0.0",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.1.10"
   }
 }

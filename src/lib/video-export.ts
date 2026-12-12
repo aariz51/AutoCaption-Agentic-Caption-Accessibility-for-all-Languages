@@ -5,6 +5,7 @@ import {
   isWordAnimation,
   type CaptionStyleConfig,
 } from "./caption-styles";
+import { enforceRealtimePlayback } from "./media-sync";
 
 export interface ExportOptions {
   videoUrl: string;
@@ -50,6 +51,7 @@ export async function exportVideoWithCaptions(
     // Wait for the video to be ready to play
     const onReady = () => {
       clearTimeout(loadTimeout);
+      enforceRealtimePlayback(video);
 
       const width = video.videoWidth || 1280;
       const height = video.videoHeight || 720;
@@ -136,6 +138,7 @@ export async function exportVideoWithCaptions(
       // Unmute for audio capture and start
       video.muted = false;
       video.currentTime = 0;
+      enforceRealtimePlayback(video);
 
       // Start recording and playing
       recorder.start(100); // chunk every 100ms

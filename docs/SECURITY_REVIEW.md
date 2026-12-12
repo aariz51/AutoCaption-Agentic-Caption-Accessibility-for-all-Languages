@@ -84,7 +84,7 @@ Constraints / notes:
   `STRIPE_WEBHOOK_SECRET` is unset — ensure it is set in production.
 - **Checkout** validates the `priceId` against a known allow-list
   (`isValidPriceId`) so arbitrary prices can't be passed.
-- **All API routes** (`whisper`, `translate`, `comprehend`, `verify-semantics`,
+- **All API routes** (`whisper`, `translate`,
   `export*`, `subscription`, `stripe/checkout`) require an authenticated user.
 - **Subscriptions RLS**: users may read only their own row; only the service role
   can write. Entitlement writes correctly use the admin client.
@@ -94,7 +94,7 @@ Constraints / notes:
 
 ## Recommended follow-ups (not blocking)
 
-1. **Rate-limit** the model routes (`whisper`, `comprehend`, `verify-semantics`)
+1. **Rate-limit** the model routes (`whisper`, `translate`)
    per user — they are auth-gated but still cost money per call.
 3. Set `STRIPE_WEBHOOK_SECRET` in every environment (drop the unverified
    fallback in production).

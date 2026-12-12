@@ -14,13 +14,12 @@ import { useState, useCallback, useRef } from "react";
 import type { Caption, ProcessingStage, LanguageSpan } from "@/lib/caption-engine";
 import { clientTranscribe } from "@/lib/client-transcribe";
 import { analyzeAudio, type AudioAnalysis } from "@/lib/audio-analysis";
-import {
-  comprehendVideo,
-  verifyAndRepairCaptions,
-  applyGlossaryFuzzyFix,
-  type VideoContext,
-} from "@/lib/semantic-agents";
 import { createClient } from "@/lib/supabase/client";
+import { canUploadVideoUnmodified } from "@/lib/media-sync";
+import {
+  mergeUnreadableAdjacentCaptions,
+  removeAdjacentDuplicateCaptions,
+} from "@/lib/source-caption-track";
 
 export interface CaptionGeneratorState {
   stage: ProcessingStage;
@@ -32,6 +31,8 @@ export interface CaptionGeneratorState {
   detectedLanguage: string;
   targetLanguage: string;
   duration: number;
+  coverage?: number;
+  warnings: string[];
   error: string | null;
   uploadProgress: number; // 0-100 for Supabase upload
   uploadStatus: "idle" | "compressing" | "uploading" | "done" | "error";
@@ -47,6 +48,8 @@ const INITIAL_STATE: CaptionGeneratorState = {
   detectedLanguage: "",
   targetLanguage: "english",
   duration: 0,
+  coverage: undefined,
+  warnings: [],
   error: null,
   uploadProgress: 0,
   uploadStatus: "idle",
@@ -91,6 +94,8 @@ export function useCaptionGenerator() {
         stage: "idle",
         error: null,
         captions: [],
+        coverage: undefined,
+        warnings: [],
         uploadProgress: 0,
         uploadStatus: "idle",
       });
@@ -143,6 +148,15 @@ export function useCaptionGenerator() {
       return;
     }
 
+    const supabase = createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) {
+      window.location.assign("/sign-in?redirect=/caption");
+      return;
+    }
+
     abortRef.current = new AbortController();
 
     // Track last upload update to throttle
@@ -150,7 +164,7 @@ export function useCaptionGenerator() {
 
     try {
       // ── PARALLEL: Start both pipelines simultaneously ──────────
-      setStage("extracting", 0, "Preparing audio & compressing video...");
+      setStage("extracting", 0, "Preparing audio and video...");
 
       // Pipeline A: Caption Generation (extract audio → transcribe → translate)
       const captionPipeline = runCaptionPipeline(
@@ -161,7 +175,7 @@ export function useCaptionGenerator() {
         setStage
       );
 
-      // Pipeline B: Compress + Upload to Supabase — returns the stored URL
+      // Pipeline B: Upload to Supabase — returns the stored URL
       // (it no longer writes its own history row; a single record is written
       // below once captions are ready, avoiding duplicate history entries).
       // Throttle status updates to prevent an infinite re-render loop.
@@ -191,6 +205,8 @@ export function useCaptionGenerator() {
           captions: captionResult.captions,
           detectedLanguage: captionResult.detectedLanguage,
           duration: captionResult.duration,
+          coverage: captionResult.coverage,
+          warnings: captionResult.warnings ?? [],
           stage: "done",
           progress: 100,
           message: `Generated ${captionResult.captions.length} captions`,
@@ -218,14 +234,6 @@ export function useCaptionGenerator() {
                 coverage: captionResult.coverage ?? null,
                 languageSpans: captionResult.languageSpans ?? null,
                 warnings: captionResult.warnings ?? [],
-                videoContext: captionResult.context
-                  ? {
-                      summary: captionResult.context.summary,
-                      domain: captionResult.context.domain,
-                      sourceLanguages: captionResult.context.sourceLanguages,
-                      glossary: captionResult.context.glossary,
-                    }
-                  : null,
               },
             });
             console.log("[History] Saved project to Supabase");
@@ -295,7 +303,8 @@ export function useCaptionGenerator() {
       captions: Caption[],
       videoUrl: string,
       videoBlob: Blob,
-      targetLanguage: string
+      targetLanguage: string,
+      quality?: { coverage?: number; warnings?: string[] }
     ) => {
       // Create a File-like object from the blob for consistency
       const file = new File([videoBlob], "restored_video", {
@@ -311,6 +320,8 @@ export function useCaptionGenerator() {
         stage: "done",
         progress: 100,
         message: `Restored ${captions.length} captions`,
+        coverage: quality?.coverage,
+        warnings: quality?.warnings ?? [],
       });
 
       console.log(
@@ -344,7 +355,6 @@ interface CaptionResult {
   coverage?: number;
   languageSpans?: LanguageSpan[];
   warnings?: string[];
-  context?: VideoContext;
 }
 
 async function runCaptionPipeline(
@@ -354,7 +364,7 @@ async function runCaptionPipeline(
   signal: AbortSignal,
   setStage: (stage: ProcessingStage, progress: number, message: string) => void
 ): Promise<CaptionResult> {
-  // ── L1-L2: Extract audio + Voice Activity Detection ─────────────
+  // Extract audio and detect speech regions.
   setStage("extracting", 10, "Extracting audio from video...");
 
   let audioBlob: Blob;
@@ -372,7 +382,7 @@ async function runCaptionPipeline(
     audioBlob = videoFile;
   }
 
-  // ── L2: report detected speech ──────────────────────────────────
+  // Report detected speech.
   if (analysis.ok) {
     setStage(
       "analyzing",
@@ -387,7 +397,7 @@ async function runCaptionPipeline(
       `VAD: ${analysis.ok ? `${analysis.speechRegions.length} regions` : "unavailable"}`
   );
 
-  // ── L3-L8: Transcribe client-side (bypasses Vercel 4.5MB limit) ──
+  // Transcribe small client-created audio windows.
   setStage("transcribing", 0, "Starting AI transcription...");
 
   const transcribeResult = await clientTranscribe(
@@ -414,111 +424,42 @@ async function runCaptionPipeline(
         : "")
   );
 
-  // ── Translate + comprehend (PARALLEL) ───────────────────────────
-  // L14 (whole-video comprehension) runs alongside translation so it adds no
-  // wall-clock time; its context then powers the semantic verify/repair pass.
-  setStage("translating", 0, `Understanding video & translating to ${targetLanguage}...`);
+  setStage("translating", 0, `Translating to ${targetLanguage}...`);
 
-  const sourceLangs = (transcribeResult.languageSpans || [])
-    .map((s) => s.lang)
-    .filter((l, i, a) => l && l !== "unknown" && a.indexOf(l) === i);
-
-  const translateP = (async (): Promise<Caption[]> => {
-    const translateRes = await fetch("/api/translate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ captions: rawCaptions, targetLanguage }),
-      signal,
-    });
-    if (!translateRes.ok) {
-      const err = await translateRes.json().catch(() => ({}));
-      throw new Error(
-        (err as { error?: string }).error || `Translation failed (${translateRes.status})`
-      );
-    }
-    const translateData = await translateRes.json();
-    return translateData.data.captions as Caption[];
-  })();
-
-  const comprehendP = comprehendVideo(rawCaptions, sourceLangs, signal);
-
-  const [translatedCaptions, context] = await Promise.all([translateP, comprehendP]);
+  const translateRes = await fetch("/api/translate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ captions: rawCaptions, targetLanguage }),
+    signal,
+  });
+  if (!translateRes.ok) {
+    const err = await translateRes.json().catch(() => ({}));
+    throw new Error(
+      (err as { error?: string }).error ||
+        `Translation failed (${translateRes.status})`
+    );
+  }
+  const translateData = await translateRes.json();
+  const translatedCaptions = mergeUnreadableAdjacentCaptions(
+    removeAdjacentDuplicateCaptions(translateData.data.captions as Caption[])
+  );
 
   setStage("translating", 100, "Translation complete");
-  if (context?.domain) {
-    console.log(`[Pipeline] Video understood as: ${context.domain}`);
-  }
-
-  // ── L15 + L16: semantic fidelity verify + context-aware repair ──
-  // Runs in up to MAX_PASSES rounds ("second-pass sweep"): each round re-scans
-  // every caption and repairs any remaining meaningless/mistranslated words.
-  // Stops early as soon as a round makes zero corrections (converged), so the
-  // extra pass only costs anything when there are actually stragglers left.
-  const MAX_SEMANTIC_PASSES = 2;
-  setStage("polishing", 0, "Verifying caption meaning...");
-  let finalCaptions = translatedCaptions;
-  const extraWarnings: string[] = [];
-  try {
-    let totalRepaired = 0;
-    for (let pass = 0; pass < MAX_SEMANTIC_PASSES; pass++) {
-      setStage(
-        "polishing",
-        pass === 0 ? 15 : 65,
-        pass === 0
-          ? "Verifying caption meaning..."
-          : "Second-pass sweep for stragglers..."
-      );
-      const result = await verifyAndRepairCaptions(
-        rawCaptions,
-        finalCaptions,
-        targetLanguage,
-        context,
-        signal
-      );
-      finalCaptions = result.captions;
-      totalRepaired += result.repaired;
-      console.log(
-        `[Pipeline] Semantic pass ${pass + 1}: repaired ${result.repaired}`
-      );
-      // No stragglers left — converged, skip further sweeps.
-      if (result.repaired === 0) break;
-    }
-
-    // Deterministic glossary fuzzy-match sweep: fixes close spelling garbles
-    // of known terms (e.g. "bifasial" → "bifacial") the LLM pass may have left.
-    const fuzzy = applyGlossaryFuzzyFix(finalCaptions, context, targetLanguage);
-    finalCaptions = fuzzy.captions;
-    totalRepaired += fuzzy.fixed;
-
-    setStage(
-      "polishing",
-      100,
-      totalRepaired > 0
-        ? `Polished — corrected ${totalRepaired} caption(s)`
-        : "Meaning verified"
-    );
-    if (totalRepaired > 0) {
-      extraWarnings.push(`Semantic check corrected ${totalRepaired} caption(s).`);
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") throw err;
-    console.warn("[Pipeline] Semantic verify skipped:", err);
-    setStage("polishing", 100, "Translation complete");
-  }
 
   return {
-    captions: finalCaptions,
+    captions: translatedCaptions,
     detectedLanguage,
     duration,
     coverage: transcribeResult.coverage,
     languageSpans: transcribeResult.languageSpans,
-    warnings: [...(transcribeResult.warnings || []), ...extraWarnings],
-    context: context || undefined,
+    warnings: (transcribeResult.warnings || []).filter(
+      (warning) => !warning.includes("implausible speech rate")
+    ),
   };
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// PIPELINE B: COMPRESS + UPLOAD TO SUPABASE
+// PIPELINE B: UPLOAD TO SUPABASE
 // ═══════════════════════════════════════════════════════════════════════
 
 type UploadStatusCallback = (
@@ -545,28 +486,14 @@ async function runUploadPipeline(
     throw new Error("Not authenticated");
   }
 
-  onStatus("compressing", 0);
-
-  // ── Compress video client-side ──────────────────────────────────
-  let compressedBlob: Blob;
-  try {
-    compressedBlob = await compressVideo(videoFile, (p) => {
-      onStatus("compressing", Math.round(p * 100));
-    });
-    console.log(
-      `[Compress] ${(videoFile.size / (1024 * 1024)).toFixed(1)}MB → ${(compressedBlob.size / (1024 * 1024)).toFixed(1)}MB`
-    );
-  } catch (err) {
-    console.warn("[Compress] Compression failed:", err);
-    compressedBlob = videoFile;
-  }
-
-  // ── Check size limit (Supabase free plan = 50MB) ────────────────
+  // MediaRecorder records elapsed wall time. Accelerating its source to make
+  // compression finish sooner changes the stored timeline and breaks caption
+  // synchronization. Preserve the source bytes whenever storage accepts them.
   const SUPABASE_MAX_SIZE = 50 * 1024 * 1024; // 50MB
-  const videoSizeMb = parseFloat((compressedBlob.size / (1024 * 1024)).toFixed(2));
-  if (compressedBlob.size > SUPABASE_MAX_SIZE) {
+  const videoSizeMb = parseFloat((videoFile.size / (1024 * 1024)).toFixed(2));
+  if (!canUploadVideoUnmodified(videoFile.size, SUPABASE_MAX_SIZE)) {
     console.warn(
-      `[Upload] Skipping — file is ${(compressedBlob.size / (1024 * 1024)).toFixed(0)}MB, exceeds 50MB Supabase limit`
+      `[Upload] Skipping — file is ${(videoFile.size / (1024 * 1024)).toFixed(0)}MB, exceeds 50MB Supabase limit`
     );
     onStatus("done", 100);
     return { videoSizeMb }; // Skip upload, captions still work fine
@@ -580,8 +507,8 @@ async function runUploadPipeline(
 
   const { error: uploadError } = await supabase.storage
     .from("videos")
-    .upload(fileName, compressedBlob, {
-      contentType: compressedBlob.type || "video/mp4",
+    .upload(fileName, videoFile, {
+      contentType: videoFile.type || "video/mp4",
       upsert: false,
     });
 
@@ -600,177 +527,6 @@ async function runUploadPipeline(
   onStatus("done", 100);
   console.log("[Upload] Video stored to Supabase ✓");
   return { videoUrl: urlData?.publicUrl || fileName, videoSizeMb };
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// VIDEO COMPRESSION (Canvas + MediaRecorder)
-// ═══════════════════════════════════════════════════════════════════════
-
-async function compressVideo(
-  file: File,
-  onProgress: (p: number) => void
-): Promise<Blob> {
-  // Skip compression for very large files to avoid browser OOM
-  if (file.size > 200 * 1024 * 1024) {
-    console.log(
-      `[Compress] Skipping — file is ${(file.size / (1024 * 1024)).toFixed(0)}MB, too large for browser compression`
-    );
-    return file;
-  }
-
-  // Check if MediaRecorder is available (not available in all environments)
-  if (typeof MediaRecorder === "undefined") {
-    console.warn("[Compress] MediaRecorder not available, skipping compression");
-    return file;
-  }
-
-  return new Promise<Blob>((resolve, reject) => {
-    const video = document.createElement("video");
-    video.muted = true;
-    video.playsInline = true;
-    video.preload = "auto";
-    // crossOrigin not needed for blob URLs, but doesn't hurt
-    video.crossOrigin = "anonymous";
-
-    const blobUrl = URL.createObjectURL(file);
-    let settled = false;
-
-    // Timeout: if video doesn't fully load within 30s, skip compression
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      console.warn("[Compress] Timed out waiting for video to load, skipping");
-      URL.revokeObjectURL(blobUrl);
-      resolve(file);
-    }, 30_000);
-
-    const cleanup = () => {
-      clearTimeout(timeout);
-      URL.revokeObjectURL(blobUrl);
-    };
-
-    video.src = blobUrl;
-
-    // Wait for the video to be fully playable before starting compression
-    video.oncanplaythrough = () => {
-      if (settled) return;
-
-      const duration = video.duration;
-      if (!duration || !isFinite(duration)) {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        console.warn("[Compress] Cannot read video duration, skipping");
-        resolve(file);
-        return;
-      }
-
-      // Target: 720p, reduced bitrate
-      const scale = Math.min(1, 720 / video.videoHeight);
-      const w = Math.round(video.videoWidth * scale) || 640;
-      const h = Math.round(video.videoHeight * scale) || 360;
-
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        console.warn("[Compress] Cannot get canvas context, skipping");
-        resolve(file);
-        return;
-      }
-
-      // Use MediaRecorder to capture compressed output
-      const stream = canvas.captureStream(24); // 24 fps
-
-      // Check for supported MIME types
-      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-        ? "video/webm;codecs=vp9"
-        : MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-          ? "video/webm;codecs=vp8"
-          : "video/webm";
-
-      let recorder: MediaRecorder;
-      try {
-        recorder = new MediaRecorder(stream, {
-          mimeType,
-          videoBitsPerSecond: 1_500_000, // 1.5 Mbps — good quality at 720p
-        });
-      } catch {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        console.warn("[Compress] MediaRecorder init failed, skipping");
-        resolve(file);
-        return;
-      }
-
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onstop = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const blob = new Blob(chunks, { type: mimeType });
-        resolve(blob);
-      };
-
-      recorder.onerror = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("MediaRecorder error"));
-      };
-
-      recorder.start(1000); // chunk every 1 second
-
-      // Play video at max speed and draw frames to canvas
-      video.playbackRate = 16; // speed up to compress faster
-      video.currentTime = 0;
-
-      const drawFrame = () => {
-        if (video.ended || video.paused) {
-          try { recorder.stop(); } catch { /* already stopped */ }
-          return;
-        }
-
-        ctx.drawImage(video, 0, 0, w, h);
-        onProgress(Math.min(video.currentTime / duration, 1));
-        requestAnimationFrame(drawFrame);
-      };
-
-      video.onplay = () => drawFrame();
-      video.onended = () => {
-        try { recorder.stop(); } catch { /* already stopped */ }
-      };
-
-      video.play().catch((err) => {
-        // Autoplay blocked in production — skip compression gracefully
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try { recorder.stop(); } catch { /* ignore */ }
-        console.warn("[Compress] Autoplay blocked, skipping compression:", err);
-        resolve(file); // Return original file instead of rejecting
-      });
-    };
-
-    video.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      // In production, video load failures are common for certain formats
-      // Return original file instead of rejecting — caption pipeline doesn't need compression
-      console.warn("[Compress] Video element failed to load, skipping compression");
-      resolve(file);
-    };
-  });
 }
 
 // ═══════════════════════════════════════════════════════════════════════

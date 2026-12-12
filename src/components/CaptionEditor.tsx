@@ -3,6 +3,7 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 import type { Caption } from "@/lib/caption-engine";
 import { formatTimestamp } from "@/lib/caption-engine";
+import { enforceRealtimePlayback } from "@/lib/media-sync";
 import {
   type CaptionStyleConfig,
   GENERATION_DEFAULT_STYLE,
@@ -67,14 +68,23 @@ export function CaptionEditor({
       }
     };
 
-    const handlePlay = () => setIsPlaying(true);
+    const handlePlay = () => {
+      enforceRealtimePlayback(video);
+      setIsPlaying(true);
+    };
     const handlePause = () => setIsPlaying(false);
-    const handleLoadedMetadata = () => setDuration(video.duration || 0);
+    const handleLoadedMetadata = () => {
+      enforceRealtimePlayback(video);
+      setDuration(video.duration || 0);
+    };
+    const handleRateChange = () => enforceRealtimePlayback(video);
 
     video.addEventListener("timeupdate", handleTimeUpdate);
     video.addEventListener("loadedmetadata", handleLoadedMetadata);
     video.addEventListener("play", handlePlay);
     video.addEventListener("pause", handlePause);
+    video.addEventListener("ratechange", handleRateChange);
+    enforceRealtimePlayback(video);
     if (video.readyState >= 1) handleLoadedMetadata();
 
     return () => {
@@ -82,6 +92,7 @@ export function CaptionEditor({
       video.removeEventListener("loadedmetadata", handleLoadedMetadata);
       video.removeEventListener("play", handlePlay);
       video.removeEventListener("pause", handlePause);
+      video.removeEventListener("ratechange", handleRateChange);
     };
   }, [captions]);
 
@@ -95,6 +106,7 @@ export function CaptionEditor({
   const seekTo = useCallback((time: number) => {
     const video = videoRef.current;
     if (video) {
+      enforceRealtimePlayback(video);
       video.currentTime = time;
       video.play();
     }
@@ -103,6 +115,7 @@ export function CaptionEditor({
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
+    enforceRealtimePlayback(video);
     if (video.paused) video.play();
     else video.pause();
   }, []);
